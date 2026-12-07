@@ -1,7 +1,8 @@
 # control/state_manager.py
+import math
 import time
 import streamlit as st
-from control.api_client import send_water_control, get_device_status
+from control.api_client import get_device_status
 
 SERIAL_MAP = {
     "정식기 1호": "gr04dec103h1dd",
@@ -48,103 +49,107 @@ def format_time(seconds: int) -> str:
         return f"{minutes}분 {rem_seconds}초"
     return f"{rem_seconds}초"
 
-def set_manual_water_on(device_name: str, device_data: dict, duration_seconds: int = 0):
-    serial = device_data["serial"]
-    # 💡 "ON" 문자열 직접 전달
-    success = send_water_control(serial, "ON")
-    
-    if success:
-        device_data["mode"] = "MANUAL"
-        device_data["water_active"] = True
-        if duration_seconds > 0:
-            device_data["end_timestamp"] = time.time() + duration_seconds
-        st.success(f"[{device_name}] 수동 급수가 시작되었습니다.")
-        st.rerun()
-    else:
-        st.error(f"[{device_name}] 수동 급수 시작 실패")
+from control.scheduler import Scheduler, connection
+from control.api_client import get_raw_token
 
-def set_nft_auto_mode(device_name: str, device_data: dict):
-    serial = device_data["serial"]
-    
-    # 💡 1단계: 급수 중단 ("OFF")
-    res1 = send_water_control(serial, "OFF")
-    time.sleep(0.3)
-    
-    # 💡 2단계: NFT 자동 모드 전환 ("AUTO")
-    res2 = send_water_control(serial, "AUTO")
-    
-    if res1 and res2:
-        device_data["mode"] = "NFT"
-        device_data["water_active"] = False
-        device_data["end_timestamp"] = None
-        st.success(f"[{device_name}] 급수 종료 및 NFT 모드 복귀")
-        st.rerun()
-    else:
-        st.error(f"[{device_name}] NFT 모드 복귀 실패")
 
-def check_and_auto_off_devices():
-    """시간이 만료된 장비를 감지하여 자동 꺼짐 처리"""
-    if "devices" not in st.session_state:
-        return
+@st.cache_resource
+def _create_scheduler(_token):
+    return Scheduler(_token)
 
-    now = time.time()
+
+def scheduler():
+    token = get_raw_token()
+    if not token:
+        st.error("LIVOS_TOKEN 또는 LIVOS_USER_TOKEN 설정을 확인하세요.")
+        st.stop()
+    ctrl = _create_scheduler(token)
+    with ctrl.lock:
+        ctrl.token = token
+    return ctrl
+
+
+def restore_timers():
+    states, queue = scheduler().snapshot()
     for name, dev in st.session_state.devices.items():
-        if dev.get("water_active") and dev.get("end_timestamp"):
-            if now >= dev["end_timestamp"]:
-                send_water_control(dev["serial"], "OFF")
-                time.sleep(0.3)
-                send_water_control(dev["serial"], "AUTO")
-                dev["mode"] = "NFT"
-                dev["water_active"] = False
-                dev["end_timestamp"] = None
-                st.toast(f"⏰ [{name}] 설정된 급수 시간이 완료되어 NFT 모드로 복귀했습니다.")
-
-def process_water_queue(selected_devices: list, duration_seconds: int):
-    """대기열 순차 급수 처리"""
-    total_count = len(selected_devices)
-    status_area = st.empty()
-    progress_bar = st.progress(0, text="순차 급수 준비 중...")
-
-    for idx, dev_name in enumerate(selected_devices):
-        dev_data = st.session_state.devices[dev_name]
-        serial = dev_data["serial"]
-
-        status_area.info(
-            f"⏳ [{idx + 1}/{total_count}] **{dev_name}** 급수 진행 중... "
-            f"(총 설정 시간: {format_time(duration_seconds)})"
-        )
-        
-        if send_water_control(serial, "ON"):
-            dev_data["mode"] = "MANUAL"
-            dev_data["water_active"] = True
-            dev_data["end_timestamp"] = time.time() + duration_seconds
-            
-            for sec in range(duration_seconds):
-                time.sleep(1)
-                remaining_sec = duration_seconds - (sec + 1)
-                overall_progress = (idx + (sec + 1) / duration_seconds) / total_count
-                
-                time_str = format_time(remaining_sec)
-                progress_bar.progress(
-                    overall_progress, 
-                    text=f"[{dev_name}] 남은 시간: {time_str} (전체 진행률: {int(overall_progress * 100)}%)"
-                )
-            
-            send_water_control(serial, "OFF")
-            time.sleep(0.3)
-            send_water_control(serial, "AUTO")
-            
-            dev_data["mode"] = "NFT"
-            dev_data["water_active"] = False
-            dev_data["end_timestamp"] = None
+        record = states.get(dev["serial"])
+        if record:
+            phase, deadline, error = record
+            dev.update(mode="NFT" if phase == "NFT 복귀 명령" else "MANUAL",
+                       water_active=phase != "NFT 복귀 명령",
+                       end_timestamp=deadline if phase == "수동 급수 명령" else None)
+            if phase == "종료 대기":
+                st.warning(f"{name} 종료 확인 대기")
+                if error:
+                    st.caption(f"최근 명령 오류: {error}")
+    if queue:
+        names = {serial: name for name, serial in SERIAL_MAP.items()}
+        serial, duration = queue[0]
+        name = names.get(serial, serial)
+        phase, deadline, _ = states.get(serial, (None, None, None))
+        if phase == "수동 급수 명령" and deadline is not None:
+            remaining = max(0, math.ceil(deadline - time.time()))
+            st.info(f"{name} 급수 실행 중 · 남은 시간 {format_time(remaining)}")
+            if duration > 0:
+                st.progress(1 - min(remaining, duration) / duration)
+        elif phase == "종료 대기":
+            st.info(f"{name} · 종료 확인 중")
         else:
-            status_area.error(f"❌ [{dev_name}] 급수 시작 실패. 다음 기기로 이동합니다.")
-            time.sleep(1)
+            st.info(f"{name} · 급수 시작 대기 중")
+        if len(queue) > 1:
+            st.caption("다음 급수 순서 · " + " → ".join(names.get(s, s) for s, _ in queue[1:]))
 
-    status_area.success(f"✅ 총 {total_count}개 기기의 순차 급수 작업이 완료되었습니다!")
-    progress_bar.empty()
-    time.sleep(2)
+
+def set_manual_water_on(device_name, device_data, duration_seconds=0):
+    ctrl = scheduler()
+    serial = device_data["serial"]
+    with ctrl.lock:
+        if serial in dict(ctrl.snapshot()[1]):
+            st.warning("순차 급수에 등록된 장비입니다.")
+            return
+        ctrl.start(serial, duration_seconds)
     st.rerun()
+
+
+def set_nft_auto_mode(device_name, device_data):
+    scheduler().stop(device_data["serial"])
+    st.rerun()
+
+
+def process_water_queue(selected_devices, duration_seconds):
+    ctrl = scheduler()
+    serials = [SERIAL_MAP[name] for name in selected_devices]
+    with ctrl.lock:
+        states, _ = ctrl.snapshot()
+        blocked = []
+        for name in selected_devices:
+            phase, _, error = states.get(SERIAL_MAP[name], (None, None, None))
+            if phase in ("수동 급수 명령", "종료 대기"):
+                message = f"{name} · {phase}"
+                if error:
+                    message += f" · {error}"
+                blocked.append(message)
+        if blocked:
+            for message in blocked:
+                st.warning(message)
+            return
+        if not ctrl.enqueue(serials, duration_seconds):
+            st.warning("기존 순차 급수가 진행 중입니다.")
+            return
+    st.rerun()
+
+
+def control_all(start):
+    ctrl = scheduler()
+    with ctrl.lock:
+        with connection() as db:
+            db.execute("DELETE FROM queue")
+        for serial in SERIAL_MAP.values():
+            if start:
+                ctrl.start(serial, 0)
+            else:
+                ctrl.stop(serial)
+
 
 def sync_with_livos_server():
     """수동 급수 중인 상태를 지키며 LIVOS 상태 동기화"""
@@ -166,25 +171,3 @@ def sync_with_livos_server():
                     dev_data["mode"] = "MANUAL"
         except Exception as e:
             print(f"[{dev_name}] 동기화 실패: {e}")
-
-def stop_all_devices_and_set_nft():
-    """모든 장비 급수 즉시 중단"""
-    if "devices" not in st.session_state:
-        return
-
-    for dev_name, dev_data in st.session_state.devices.items():
-        try:
-            send_water_control(dev_data["serial"], "OFF")
-            time.sleep(0.1)
-            send_water_control(dev_data["serial"], "AUTO")
-        except Exception as e:
-            print(f"[{dev_name}] 긴급 중단 API 실패: {e}")
-
-        dev_data["mode"] = "NFT"
-        dev_data["water_active"] = False
-        dev_data["end_timestamp"] = None
-
-    if "water_queue" in st.session_state:
-        st.session_state.water_queue = []
-    
-    st.toast("🚨 모든 장치의 급수가 중단되고 NFT 자동 모드로 전환되었습니다.", icon="🛑")

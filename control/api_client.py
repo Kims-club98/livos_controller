@@ -1,17 +1,21 @@
 # control/api_client.py
-import os
-import time  # 💡 대기시간 처리를 위해 추가
-import requests
-import streamlit as st
+# 대시보드와 LIVOS 서버 간의 통신을 담당하는 모듈(대시보드 명령 시 request 하고 파일의 서버 응답을 받아옴)
+import os # Livos 토큰 읽기
+import time  # 💡 대기시간 처리를 위해 추가(명령 전송 후 1.5초 대기 목적)
+import requests # LIVOS 서버에 HTTP 요청 목적
+import streamlit as st # 성공/실패 메시지 표시 및 streamlit toast 알림 목적
 
+# .env 파일 로드 시도 (환경변수 설정용)
 try:
     from dotenv import load_dotenv
     load_dotenv()
 except Exception:
     pass
 
+# livos 서버 기본 주소
 BASE_URL = "https://kr.api.livos.io"
 
+## 인증토큰 가져오기
 def get_raw_token():
     token = None
     try:
@@ -28,6 +32,7 @@ def get_raw_token():
         return token.strip().replace("Bearer ", "").replace("Token ", "").strip()
     return None
 
+# 장비 1대에 명령 보내기
 def send_water_control(serial_number: str, mode_command: str) -> bool:
     """
     LIVOS 정식기 급수 제어 API 호출
@@ -102,3 +107,38 @@ def get_device_status(serial_number: str) -> dict:
     except Exception as e:
         print(f"[{serial_number}] 상태 조회 예외: {e}")
         return None
+
+def command(serial: str, action: str, token: str | None) -> None:
+    """타이머에서 호출하는 LIVOS 급수 명령. 실패 이유를 스케줄러에 전달합니다."""
+    if not token or not token.strip():
+        raise ValueError(
+            "LIVOS 토큰을 읽지 못했습니다. "
+            "Streamlit Secrets 또는 .env의 LIVOS_TOKEN을 확인하세요."
+        )
+
+    action = action.strip().lower()
+    if action not in ("on", "off", "auto"):
+        raise ValueError(f"지원하지 않는 급수 명령: {action}")
+
+    response = requests.post(
+        f"{BASE_URL}/nanofarm/v1/nanofarm/control",
+        headers={
+            "Authorization": f"Token {token.strip()}",
+            "Accept": "application/json",
+        },
+        json={
+            "serialNumber": serial,
+            "control": {"waterLevel": action},
+        },
+        timeout=5,
+    )
+
+    if response.status_code == 401:
+        raise ValueError(
+            f"{action.upper()} 요청 인증 실패 (401). "
+            "앱이 토큰 값을 읽었지만 LIVOS 서버가 거절했습니다."
+        )
+
+    response.raise_for_status()
+    if response.status_code != 200:
+        raise ValueError(f"{action.upper()} 요청 응답: HTTP {response.status_code}")
